@@ -67,6 +67,35 @@ class DailyMappingTest(unittest.TestCase):
         self.assertEqual(self.run_mapper(routes), 0)
         self.assertEqual(self.groups()["85"]["22"], "sv1")
 
+    def test_english_catalog_updates_a_previous_miss_without_rewriting_known_groups(self):
+        self.old["3"] = {"10": "base1", "24837": None}
+        m.save_json(self.maps / "groups.json", self.old)
+        catalog = [{"id": f"set{i}", "name": f"Set {i}"} for i in range(100)]
+        catalog += [
+            {"id": "me55", "name": "30th Celebration"},
+            {"id": "x-30c", "name": "ME: 30th Celebration"},
+            {"id": "me55c", "name": "30th Celebration: Classic Collection"},
+        ]
+        routes = {
+            f"{m.TCGCSV}/3/groups": {"results": [
+                {"groupId": 10, "name": "Base Set"},
+                {"groupId": 24837, "name": "ME: 30th Celebration Classic Collection"},
+            ]},
+            m.POKEMON_SETS: catalog,
+            f"{m.TCGCSV}/3/24837/products": {"results": []},
+        }
+        with patch.object(m, "CATEGORIES", {3: "pokemon"}):
+            self.assertEqual(self.run_mapper(routes), 0)
+            self.assertIsNone(self.groups()["3"]["24837"])
+            routes[f"{m.TCGCSV}/3/24837/products"]["results"] = [
+                {"productId": 42, "extendedData": [
+                    {"name": "Number", "value": "001/030"}]}
+            ]
+            self.assertEqual(self.run_mapper(routes), 0)
+        self.assertEqual(self.groups()["3"], {"10": "base1", "24837": "me55c"})
+        self.assertEqual(m.load_json(self.maps / "products/pokemon/me55c.json", {}),
+                         {"42": ["1", 0]})
+
     def test_explicit_rebuild_still_raises_on_catalog_timeout(self):
         with patch.object(m, "NEW_ONLY", False), self.assertRaises(URLError):
             self.run_mapper({
