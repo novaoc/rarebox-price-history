@@ -98,10 +98,12 @@ def ingest_date(date: dt.date, pmaps, store, last_seen, zbin, tmp: Path) -> bool
         root = cands[0] if cands else out
 
     n_points = 0
+    seen_categories = 0
     for cat in CATEGORIES:
         cat_dir = root / str(cat)
         if not cat_dir.exists():
             continue
+        seen_categories += 1
         for gdir in cat_dir.iterdir():
             key = (cat, gdir.name)
             if key not in pmaps:
@@ -134,6 +136,9 @@ def ingest_date(date: dt.date, pmaps, store, last_seen, zbin, tmp: Path) -> bool
     shutil.rmtree(out, ignore_errors=True)
     arc.unlink(missing_ok=True)
     log(f"  {ds}: +{n_points} points")
+    if seen_categories != len(CATEGORIES):
+        err(f"  incomplete archive {ds}: found {seen_categories}/{len(CATEGORIES)} tracked categories")
+        return False
     return True
 
 
@@ -204,7 +209,7 @@ def flush(store, today: dt.date, *, backfill=False):
         if backfill and not changed:
             continue
         existing["cards"] = ex_cards
-        existing["updated"] = max(existing.get("updated") or ds, ds) if backfill else ds
+        existing["updated"] = max(existing.get("updated") or ds, ds)
         save_json(path, existing)
         n_files += 1
     log(f"wrote {n_files} set files")
@@ -272,18 +277,25 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp_s:
         tmp = Path(tmp_s)
         for d in dates:
+            observed = d
             okd = ingest_date(d, pmaps, store, last_seen, zbin, tmp)
             if not okd and args.today and d == dt.date.today():
-                # today's archive not published yet — fall back to yesterday
-                okd = ingest_date(d - dt.timedelta(days=1), pmaps, store, last_seen, zbin, tmp)
-            done_any = done_any or okd
-            if okd:
-                last_success = d
+                # Discard any partial results before trying the previous date.
+                store.clear()
+                last_seen.clear()
+                seed_last_seen(pmaps, last_seen)
+                observed = d - dt.timedelta(days=1)
+                okd = ingest_date(observed, pmaps, store, last_seen, zbin, tmp)
+            if not okd:
+                err(f"source archive unavailable or incomplete: {observed}")
+                return 1
+            done_any = True
+            last_success = observed
 
     if not done_any:
         err("no archives ingested")
         return 1
-    flush(store, last_success if args.backfill else dates[-1], backfill=args.backfill)
+    flush(store, last_success, backfill=args.backfill)
     return 0
 
 
