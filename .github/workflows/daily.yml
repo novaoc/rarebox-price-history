@@ -4,6 +4,11 @@
 name: Daily price history
 
 on:
+  # Verify code changes to this ingest workflow without waiting for cron.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/daily.yml'
   schedule:
     - cron: "30 21 * * *"
     - cron: "30 23 * * *"
