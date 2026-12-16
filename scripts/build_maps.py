@@ -10,18 +10,20 @@ Rarebox app uses. Two outputs:
 setKey per game matches what the app can derive:
   pokemon     pokemontcg.io set id (sv8, base1) — joined by set NAME
   pokemon-ja  tcgdex set id — tcgplayer group abbreviation IS the tcgdex id
-  mtg         scryfall set code — group abbreviation, validated vs scryfall
+  mtg         Scryfall set code; product IDs joined to exact Scryfall printings
   lorcana     lorcast set code — joined by set name
   one-piece   optcgapi set_id — abbreviation "OP01"→"OP-01", name fallback
   yugioh      slug(group name) — the app slugs ygoprodeck set_name the same way
   riftbound   riftcodex set_id — group abbreviation (OGN/UNL/...), name fallback
 
-Run with --new-only to map only groups absent from maps/groups.json (daily CI).
+Run with --new-only for new groups and outstanding catalog/product repairs.
+Existing complete mappings are preserved.
 """
 
 import re
 import sys
 import time
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 from common import (  # noqa: E402
@@ -88,8 +90,58 @@ def riftbound_set_index():
 
 def scryfall_codes():
     d = fetch_json("https://api.scryfall.com/sets")
-    return {s["code"] for s in d.get("data", [])}
+    codes = {s["code"] for s in d.get("data", [])}
+    if not codes:
+        raise ValueError("Scryfall set index unavailable or incomplete")
+    return codes
 
+
+def scryfall_product_numbers(set_key):
+    """Resolve standard TCGplayer product IDs to this set's exact printings.
+
+    TCGCSV Number values can change after publication. Never use them as
+    substitutes for Scryfall's collector numbers, names, or ordering guesses.
+    """
+    seen = {}
+    collisions = set()
+    for page in range(1, 25):
+        query = urlencode({"q": f"set:{set_key}", "unique": "prints", "page": page})
+        listing = fetch_json(f"https://api.scryfall.com/cards/search?{query}")
+        cards = listing.get("data")
+        if not isinstance(cards, list) or not cards or not isinstance(listing.get("has_more"), bool):
+            raise ValueError(f"Incomplete Scryfall print list for {set_key}")
+        for card in cards:
+            if card.get("set") != set_key:
+                raise ValueError(f"Unexpected Scryfall set in print list for {set_key}")
+            # Etched-only IDs are not a fallback for this no-finish product map.
+            pid = card.get("tcgplayer_id")
+            number = (card.get("collector_number") or "").strip().lower()
+            if pid and number:
+                pid = str(pid)
+                if pid in seen and seen[pid] != number:
+                    collisions.add(pid)
+                seen[pid] = number
+        if not listing["has_more"]:
+            return {pid: number for pid, number in seen.items() if pid not in collisions}
+        time.sleep(0.11)
+    raise ValueError(f"Too many pages of Scryfall printings in {set_key}")
+
+
+def mtg_product_map(set_key, products):
+    canonical = scryfall_product_numbers(set_key)
+    grouped = {}
+    for product in products:
+        pid = str(product.get("productId") or "")
+        number = canonical.get(pid)
+        if number:
+            grouped.setdefault(number, set()).add(pid)
+    # Format does not tag finish or every product ID in the output chart.
+    # Hold out genuine conflicts instead of using name or array-order guesses.
+    return {
+        next(iter(pids)): [number, 0]
+        for number, pids in grouped.items()
+        if len(pids) == 1
+    }
 
 def map_group(game, g, ctx):
     """Return setKey for a tcgplayer group, or None."""
@@ -144,6 +196,8 @@ def op_variant_slug(name: str) -> str:
 
 def card_key(game, p):
     """Per-game card key from a tcgplayer product. None = not a single card."""
+    if game == "mtg":
+        raise ValueError("MTG requires the exact Scryfall product join")
     num = product_number(p)
     if game == "riftbound":
         # riftcodex carries tcgplayer_id per printing — key by productId
@@ -157,9 +211,9 @@ def card_key(game, p):
         v = op_variant_slug(p.get("name", ""))
         return f"{base}#{v}" if v else base
     if game == "yugioh":
+        if num.strip().upper() in {"N/A", "N/A.", "-"}:
+            return None
         return num.split("/")[0].strip().upper()
-    if game == "mtg":
-        return num.split("/")[0].strip().lower()
     # pokemon / pokemon-ja / lorcana
     return norm_number(num)
 
@@ -182,6 +236,13 @@ def load_set_context(game):
     return {}
 
 
+def missing_ygo_products(game, set_key):
+    # Older runs remembered the set slug even when a newly announced
+    # group contained no cards, permanently excluding it from --new-only.
+    return (game == "yugioh" and bool(set_key)
+            and not load_json(MAPS / "products" / game / f"{set_key}.json", {}))
+
+
 def main() -> int:
     groups_map = load_json(MAPS / "groups.json", {})
     best_effort = NEW_ONLY and not RETRY_UNMATCHED
@@ -196,7 +257,8 @@ def main() -> int:
             else:
                 todo = [g for g in groups if not NEW_ONLY
                         or str(g["groupId"]) not in cat_map
-                        or (game == "pokemon" and cat_map[str(g["groupId"])] is None)]
+                        or (game in ("pokemon", "mtg") and cat_map[str(g["groupId"])] is None)
+                        or missing_ygo_products(game, cat_map.get(str(g["groupId"])))]
             log(f"[{game}] {len(groups)} groups, mapping {len(todo)}")
             if not todo:
                 continue
@@ -210,13 +272,20 @@ def main() -> int:
         groups_map[str(cat)] = cat_map
         for g in todo:
             gid = str(g["groupId"])
-            set_key = map_group(game, g, ctx)
+            # A repair may fill a missing table, never rename a published group.
+            known = cat_map.get(gid) if game == "yugioh" and NEW_ONLY else None
+            set_key = known or map_group(game, g, ctx)
+            if (game == "yugioh" and NEW_ONLY and not known and set_key in cat_map.values()):
+                continue  # another group owns this slug
             if not set_key:
                 unmatched.append(f"{game}: {g.get('abbreviation')!r} {g.get('name')!r}")
-                cat_map[gid] = None  # English groups retry as the catalog catches up
+                cat_map[gid] = None  # English and MTG retry as catalogs catch up
                 continue
             if game == "pokemon" and NEW_ONLY and set_key in cat_map.values():
                 # The existing product map belongs to a different group.
+                continue
+            if game == "mtg" and any(owner != gid and mapped == set_key for owner, mapped in cat_map.items()):
+                # Do not replace another group's product map even when building all sets.
                 continue
             # product map for this set
             try:
@@ -224,6 +293,20 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001
                 err(f"  {game}/{set_key}: products fetch failed ({e})")
                 # Leave temporary failures pending rather than recording a no-match.
+                continue
+            if game == "mtg":
+                try:
+                    pmap = mtg_product_map(set_key, prods)
+                except (OSError, ValueError) as exc:
+                    if not best_effort:
+                        raise
+                    err(f"  [{game}] {set_key}: verification unavailable ({exc}); keeping existing map")
+                    continue
+                if pmap:
+                    save_json(MAPS / "products" / game / f"{set_key}.json", pmap)
+                    cat_map[gid] = set_key
+                # No verified printings yet: retry on the next run.
+                time.sleep(0.11)
                 continue
             # A printing is only a "variant" to skip when it COLLIDES with another
             # product on the same collector number (e.g. a Mirror Foil sharing the
@@ -242,10 +325,17 @@ def main() -> int:
                     for p in grp:
                         pmap[str(p["productId"])] = [key, 0]
                     continue
+                if game == "yugioh":
+                    # Metadata can contain several rarities AND several
+                    # artworks of the same rarity at one collector code.
+                    # Keep those printings out of the unqualified series.
+                    for p in grp:
+                        pmap[str(p["productId"])] = [key, 1]
+                    continue
                 base = next((p for p in grp if not is_variant_name(p.get("name", ""))), grp[0])
                 for p in grp:
                     pmap[str(p["productId"])] = [key, 0 if p is base else 1]
-            if game == "pokemon" and not pmap:
+            if game in ("pokemon", "yugioh") and not pmap:
                 # A set can appear in the catalog before it has numbered products.
                 continue
             if pmap:
