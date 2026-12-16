@@ -40,6 +40,10 @@ UTC days since January 1, 1970. Variants are lowercased, for example `normal`
 or `holofoil`. A missing series means there are no recorded points for that
 card and variant, not that its price is zero.
 
+The archive uses TCGplayer's Market Price when available, and its median
+listing price otherwise. The file does not label which measure each point
+uses. These are price guides, not individual sales.
+
 | Game key | Set key | Card key |
 | --- | --- | --- |
 | `pokemon` | Pokémon TCG set ID, e.g. `swsh12tg` | Normalized collector number, e.g. `tg25` |
