@@ -1,33 +1,72 @@
-# rarebox-price-history
+# Rarebox Price History
 
-Daily TCGplayer market-price history for every game [Rarebox](https://github.com/novaoc/rarebox)
-tracks — Pokémon (EN + JP), Magic, Yu-Gi-Oh!, Lorcana, One Piece, Riftbound —
-served as static per-set JSON over raw.githubusercontent (CORS `*`).
+Build price charts from historical TCGplayer prices, without downloading and
+unpacking a separate archive for each date. [Rarebox](https://rarebox.io/) joins
+[TCGCSV's daily archives](https://tcgcsv.com/faq)
+to card identifiers and publishes one static JSON file per set.
 
-Source data: [tcgcsv.com](https://tcgcsv.com) daily price archives
-(`prices-YYYY-MM-DD.ppmd.7z`, published since 2024-02-08). A GitHub Action
-appends one point per card per day; history accumulates from there.
+The archive covers Pokémon (English and Japanese), Magic: The Gathering,
+Yu-Gi-Oh!, Lorcana, One Piece, and Riftbound. Coverage goes back as far as
+February 8, 2024, depending on the game, set, card, and printing.
 
+## Quick start
+
+Fetch `data/{game}/{setKey}.json` from this repository's
+[raw data directory](https://github.com/novaoc/rarebox-price-history/tree/main/data).
+The JSON is CORS-enabled and needs no API key.
+
+```js
+const url =
+  'https://raw.githubusercontent.com/novaoc/rarebox-price-history/main/data/pokemon/swsh12tg.json'
+const response = await fetch(url)
+if (!response.ok) throw new Error(`Price history unavailable: ${response.status}`)
+
+const history = await response.json()
+// Judge (TG25), Silver Tempest Trainer Gallery, holofoil
+const chart = (history.cards.tg25?.holofoil ?? []).map(([epochDay, usd]) => ({
+  date: new Date(epochDay * 86_400_000).toISOString().slice(0, 10),
+  usd,
+}))
 ```
-data/{game}/{setKey}.json
-{
-  "schema": 1,
-  "updated": "2026-06-11",
-  "cards": { "<cardKey>": { "normal": [[epochDay, usd], ...], "holofoil": [...] } }
-}
-```
 
-- `game`: `pokemon` `pokemon-ja` `mtg` `yugioh` `lorcana` `one-piece` `riftbound`
-- `setKey`: the id the app already uses (pokemontcg.io set id, tcgdex set id,
-  scryfall code, slug(ygo set name), lorcast code, optcgapi set id, riftcodex id)
-- `cardKey`: collector number (normalized) for most games; `OP01-001`-style ids
-  for One Piece; YGO set codes; tcgplayer productId for Riftbound
-- `epochDay`: days since 1970-01-01 UTC (multiply by 86400000 for JS Date)
-- Points are change-only with a 7-day heartbeat; daily granularity for the last
-  90 days, weekly beyond.
+See the [Rarebox Data docs](https://docs.rarebox.io/data/rarebox-data#price-history-charts)
+for the history guide, card catalogs, and latest-price snapshots.
 
-Rebuild joins: `python3 scripts/build_maps.py` · Backfill:
-`python3 scripts/ingest.py --since 2024-02-08 --step 7` · Daily:
-`python3 scripts/ingest.py --today`
+## How to read the data
 
-Prices © TCGplayer, via tcgcsv. For personal collection tracking.
+Each file has `schema`, `updated`, and `cards` fields. Look up
+`cards[cardKey][variant]` for pairs of `[epochDay, usd]`. An epoch day counts
+UTC days since January 1, 1970. Variants are lowercased, for example `normal`
+or `holofoil`. A missing series means there are no recorded points for that
+card and variant, not that its price is zero.
+
+| Game key | Set key | Card key |
+| --- | --- | --- |
+| `pokemon` | Pokémon TCG set ID, e.g. `swsh12tg` | Normalized collector number, e.g. `tg25` |
+| `pokemon-ja` | Lowercase TCGdex set ID | Normalized collector number |
+| `mtg` | Scryfall set code | Lowercase collector number |
+| `yugioh` | Slug of the set name | Uppercase card code, e.g. `MRD-060` |
+| `lorcana` | Lorcast set code | Normalized collector number |
+| `one-piece` | OPTCG API set ID | Card ID, e.g. `OP01-001`, sometimes with a variant suffix |
+| `riftbound` | Riftcodex set ID | TCGplayer product ID as a string |
+
+The job checks for a daily archive, but the chart data is **sampled**. It
+records price changes and can keep periodic observations for flat prices.
+Points older than 90 days are compacted to weekly buckets. A recent
+`updated` date does not mean a card has a point for that day; use the series
+itself to see when a price was last recorded.
+
+## Credit the archive
+
+If you use this history in a chart, app, or report, we'd appreciate a link
+under the chart or in your documentation. You can copy this line:
+
+> Historical prices from [Rarebox Price History](https://github.com/novaoc/rarebox-price-history), built from TCGplayer data via [TCGCSV](https://tcgcsv.com).
+
+## Maintainer commands
+
+- Rebuild set and product mappings: `python3 scripts/build_maps.py`
+- Backfill at weekly intervals: `python3 scripts/ingest.py --since 2024-02-08 --step 7`
+- Ingest the latest available daily archive: `python3 scripts/ingest.py --today`
+
+Prices © TCGplayer, via TCGCSV. For personal collection tracking.
