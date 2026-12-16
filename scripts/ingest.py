@@ -14,6 +14,7 @@ compacted to one per ISO week at write time.
 import argparse
 import datetime as dt
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,14 @@ from common import (  # noqa: E402
 
 HEARTBEAT_DAYS = 7
 DAILY_WINDOW = 90  # newer than this: keep daily; older: weekly
+
+# First recorded observations in the published Rarebox history, not necessarily
+# the first upstream files. Accept earlier rows when they exist; do not reject a
+# valid 2024 archive for not containing games that weren't tracked yet.
+REQUIRED_FROM = {
+    85: dt.date(2024, 12, 12),  # Japanese Pokémon
+    89: dt.date(2025, 10, 9),   # Riftbound
+}
 
 
 def day_num(d: dt.date) -> int:
@@ -98,20 +107,40 @@ def ingest_date(date: dt.date, pmaps, store, last_seen, zbin, tmp: Path) -> bool
         root = cands[0] if cands else out
 
     n_points = 0
-    seen_categories = 0
+    priced_categories = set()
+    malformed = []
+    # Some legacy product maps put multiple TCGplayer product IDs on one
+    # collector number and finish. Never take whichever ID happens to appear
+    # first, last or highest. Resolve the whole day before change detection.
+    candidates = {}
+    conflicts = set()
     for cat in CATEGORIES:
         cat_dir = root / str(cat)
         if not cat_dir.exists():
             continue
-        seen_categories += 1
         for gdir in cat_dir.iterdir():
             key = (cat, gdir.name)
             if key not in pmaps:
                 continue
             game, set_key, prods = pmaps[key]
             try:
-                rows = json.loads((gdir / "prices").read_text())["results"]
-            except (OSError, ValueError, KeyError):
+                payload = json.loads((gdir / "prices").read_text())
+                if (not isinstance(payload, dict) or payload.get("success") is False
+                        or payload.get("errors") or not isinstance(payload.get("results"), list)):
+                    raise ValueError("invalid group payload")
+                rows = payload["results"]
+                # Valid individual groups can be empty (e.g. unreleased sets).
+                for row in rows:
+                    if (not isinstance(row, dict) or not row.get("productId")
+                            or not isinstance(row.get("subTypeName") or "Normal", str)):
+                        raise ValueError("invalid product row")
+                    for field in ("marketPrice", "midPrice"):
+                        value = row.get(field)
+                        if value is not None and (type(value) not in (int, float)
+                                                  or not math.isfinite(value) or value < 0):
+                            raise ValueError("invalid price")
+            except (OSError, ValueError):
+                malformed.append(f"{cat}/{gdir.name}")
                 continue
             for row in rows:
                 pid = str(row.get("productId"))
@@ -124,21 +153,37 @@ def ingest_date(date: dt.date, pmaps, store, last_seen, zbin, tmp: Path) -> bool
                 price = pick_price(row)
                 if price is None:
                     continue
+                # Count before change detection: a repeat archive can legitimately
+                # append no new observations while still containing valid quotes.
+                priced_categories.add(cat)
                 sub = (row.get("subTypeName") or "Normal").lower()
                 skey = (game, set_key, card_key, sub)
-                last = last_seen.get(skey)
-                if last is not None and last[1] == price and day - last[0] < HEARTBEAT_DAYS:
-                    continue
-                store[(game, set_key)][card_key].setdefault(sub, []).append([day, price])
-                last_seen[skey] = (day, price)
-                n_points += 1
+                if skey in candidates and candidates[skey] != price:
+                    conflicts.add(skey)
+                else:
+                    candidates[skey] = price
 
     shutil.rmtree(out, ignore_errors=True)
     arc.unlink(missing_ok=True)
-    log(f"  {ds}: +{n_points} points")
-    if seen_categories != len(CATEGORIES):
-        err(f"  incomplete archive {ds}: found {seen_categories}/{len(CATEGORIES)} tracked categories")
+    required = {cat for cat in CATEGORIES if date >= REQUIRED_FROM.get(cat, dt.date.min)}
+    missing = sorted(required - priced_categories)
+    if malformed or missing:
+        err(f"  incomplete archive {ds}: missing mapped quotes in {missing}; "
+            f"invalid mapped groups: {malformed[:10]}")
         return False
+    if conflicts:
+        err(f"  {ds}: skipped {len(conflicts)} ambiguous card/finish prices")
+    for skey, price in candidates.items():
+        if skey in conflicts:
+            continue
+        last = last_seen.get(skey)
+        if last is not None and last[1] == price and day - last[0] < HEARTBEAT_DAYS:
+            continue
+        game, set_key, card_key, sub = skey
+        store[(game, set_key)][card_key].setdefault(sub, []).append([day, price])
+        last_seen[skey] = (day, price)
+        n_points += 1
+    log(f"  {ds}: +{n_points} points")
     return True
 
 
