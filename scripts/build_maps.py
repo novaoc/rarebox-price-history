@@ -53,9 +53,20 @@ POKEMON_NAME_FIXES = {
 POKEMON_STRIP_PREFIX = re.compile(r"^(sm|swsh|sv|xy|bw|me|hgss|dp|pl|ex|col)\s+")
 
 
+POKEMON_SETS = "https://raw.githubusercontent.com/novaoc/rarebox-data/main/catalog/pokemon/sets.json"
+
+
 def pokemon_set_index():
-    sets = fetch_json("https://api.pokemontcg.io/v2/sets?select=id,name")["data"]
-    return {norm_name(s["name"]): s["id"] for s in sets}
+    sets = fetch_json(POKEMON_SETS)
+    if not isinstance(sets, list) or len(sets) < 100:
+        raise ValueError("English Pokémon catalog unavailable or incomplete")
+    candidates = {}
+    for s in sets:
+        if s["id"].startswith("x-"):
+            continue  # TCGCSV-derived extras can duplicate canonical sets
+        name = norm_name(s["name"])
+        candidates.setdefault(name, set()).add(s["id"])
+    return {name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1}
 
 
 def lorcana_set_index():
@@ -183,7 +194,9 @@ def main() -> int:
             if RETRY_UNMATCHED:
                 todo = [g for g in groups if cat_map.get(str(g["groupId"])) is None]
             else:
-                todo = [g for g in groups if not (NEW_ONLY and str(g["groupId"]) in cat_map)]
+                todo = [g for g in groups if not NEW_ONLY
+                        or str(g["groupId"]) not in cat_map
+                        or (game == "pokemon" and cat_map[str(g["groupId"])] is None)]
             log(f"[{game}] {len(groups)} groups, mapping {len(todo)}")
             if not todo:
                 continue
@@ -200,7 +213,10 @@ def main() -> int:
             set_key = map_group(game, g, ctx)
             if not set_key:
                 unmatched.append(f"{game}: {g.get('abbreviation')!r} {g.get('name')!r}")
-                cat_map[gid] = None  # remembered so --new-only skips it
+                cat_map[gid] = None  # English groups retry as the catalog catches up
+                continue
+            if game == "pokemon" and NEW_ONLY and set_key in cat_map.values():
+                # The existing product map belongs to a different group.
                 continue
             # product map for this set
             try:
@@ -229,6 +245,9 @@ def main() -> int:
                 base = next((p for p in grp if not is_variant_name(p.get("name", ""))), grp[0])
                 for p in grp:
                     pmap[str(p["productId"])] = [key, 0 if p is base else 1]
+            if game == "pokemon" and not pmap:
+                # A set can appear in the catalog before it has numbered products.
+                continue
             if pmap:
                 save_json(MAPS / "products" / game / f"{set_key}.json", pmap)
             cat_map[gid] = set_key
