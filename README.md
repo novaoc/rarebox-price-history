@@ -66,7 +66,8 @@ under the chart or in your documentation. You can copy this line:
 ## Maintainer commands
 
 - Rebuild set and product mappings: `python3 scripts/build_maps.py`
-- Backfill at weekly intervals: `python3 scripts/ingest.py --since 2024-02-08 --step 7`
+- Build an empty archive at weekly intervals: `python3 scripts/ingest.py --since 2024-02-08 --step 7`
+- Restore a bounded gap from original daily archives: `python3 scripts/ingest.py --since 2026-09-17 --until 2026-10-29 --step 7 --backfill`. This fills missing dates (one point per missing week for older data) without replacing published prices or rolling back the file's update date.
 - Ingest the latest available daily archive: `python3 scripts/ingest.py --today`
 
 Prices © TCGplayer, via TCGCSV. For personal collection tracking.

@@ -159,24 +159,52 @@ def compact(points, today_day):
     return out
 
 
-def flush(store, today: dt.date):
+def merge_backfill(current, incoming, today_day):
+    """Restore missing observations without changing already published ones."""
+    cutoff = today_day - DAILY_WINDOW
+    protected_days = {d for d, _ in current}
+    protected_weeks = {d // 7 for d, _ in current if d < cutoff}
+    weekly = {}
+    recent = {}
+    for d, p in sorted(incoming):
+        if d in protected_days:
+            continue
+        if d < cutoff:
+            if d // 7 not in protected_weeks:
+                weekly[d // 7] = [d, p]
+        else:
+            recent[d] = [d, p]
+    return sorted([*current, *weekly.values(), *recent.values()])
+
+
+def flush(store, today: dt.date, *, backfill=False):
     today_day = day_num(today)
     ds = today.isoformat()
     n_files = 0
+    cutoff_day = day_num(dt.date.today()) if backfill else today_day
     for (game, set_key), cards in store.items():
         path = DATA / game / f"{set_key}.json"
         existing = load_json(path, {"schema": 1, "cards": {}})
         ex_cards = existing.get("cards", {})
+        changed = False
         for card_key, subs in cards.items():
             ec = ex_cards.setdefault(card_key, {})
             for sub, pts in subs.items():
                 cur = ec.get(sub, [])
+                if backfill:
+                    merged = merge_backfill(cur, pts, cutoff_day)
+                    if merged != cur:
+                        ec[sub] = merged
+                        changed = True
+                    continue
                 last_day = cur[-1][0] if cur else -1
                 add = [p for p in sorted(pts) if p[0] > last_day]
                 if add:
                     ec[sub] = compact(cur + add, today_day)
+        if backfill and not changed:
+            continue
         existing["cards"] = ex_cards
-        existing["updated"] = ds
+        existing["updated"] = max(existing.get("updated") or ds, ds) if backfill else ds
         save_json(path, existing)
         n_files += 1
     log(f"wrote {n_files} set files")
@@ -205,7 +233,13 @@ def main() -> int:
     ap.add_argument("--until")
     ap.add_argument("--step", type=int, default=1)
     ap.add_argument("--today", action="store_true")
+    ap.add_argument("--backfill", action="store_true",
+                    help="merge missing historical observations; requires --dates or a bounded --since/--until")
     args = ap.parse_args()
+    if args.backfill and (args.today or not (args.dates or (args.since and args.until))):
+        ap.error("--backfill requires --dates, or --since with --until, and cannot use --today")
+    if args.step < 1:
+        ap.error("--step must be at least 1")
 
     dates = []
     if args.dates:
@@ -228,9 +262,13 @@ def main() -> int:
 
     store = defaultdict(lambda: defaultdict(dict))
     last_seen = {}
-    seed_last_seen(pmaps, last_seen)
+    if args.backfill:
+        dates = sorted(set(dates))
+    else:
+        seed_last_seen(pmaps, last_seen)
 
     done_any = False
+    last_success = None
     with tempfile.TemporaryDirectory() as tmp_s:
         tmp = Path(tmp_s)
         for d in dates:
@@ -239,11 +277,13 @@ def main() -> int:
                 # today's archive not published yet — fall back to yesterday
                 okd = ingest_date(d - dt.timedelta(days=1), pmaps, store, last_seen, zbin, tmp)
             done_any = done_any or okd
+            if okd:
+                last_success = d
 
     if not done_any:
         err("no archives ingested")
         return 1
-    flush(store, dates[-1])
+    flush(store, last_success if args.backfill else dates[-1], backfill=args.backfill)
     return 0
 
 
