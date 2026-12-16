@@ -153,25 +153,48 @@ def card_key(game, p):
     return norm_number(num)
 
 
+def load_set_context(game):
+    """Load only the index needed to map this game's pending groups."""
+    if game == "pokemon":
+        return {"pokemon": pokemon_set_index()}
+    if game == "lorcana":
+        index, codes = lorcana_set_index()
+        return {"lorcana": index, "lor_codes": codes}
+    if game == "one-piece":
+        index, codes = onepiece_set_index()
+        return {"one-piece": index, "op_ids": codes}
+    if game == "riftbound":
+        index, codes = riftbound_set_index()
+        return {"riftbound": index, "rift_ids": codes}
+    if game == "mtg":
+        return {"scry": scryfall_codes()}
+    return {}
+
+
 def main() -> int:
     groups_map = load_json(MAPS / "groups.json", {})
-    ctx = {}
-    log("loading set indexes…")
-    ctx["pokemon"] = pokemon_set_index()
-    ctx["lorcana"], ctx["lor_codes"] = lorcana_set_index()
-    ctx["one-piece"], ctx["op_ids"] = onepiece_set_index()
-    ctx["riftbound"], ctx["rift_ids"] = riftbound_set_index()
-    ctx["scry"] = scryfall_codes()
-
+    best_effort = NEW_ONLY and not RETRY_UNMATCHED
     unmatched = []
+    skipped = []
     for cat, game in CATEGORIES.items():
-        cat_map = groups_map.setdefault(str(cat), {})
-        groups = fetch_json(f"{TCGCSV}/{cat}/groups")["results"]
-        if RETRY_UNMATCHED:
-            todo = [g for g in groups if cat_map.get(str(g["groupId"])) is None]
-        else:
-            todo = [g for g in groups if not (NEW_ONLY and str(g["groupId"]) in cat_map)]
-        log(f"[{game}] {len(groups)} groups, mapping {len(todo)}")
+        cat_map = groups_map.get(str(cat), {})
+        try:
+            groups = fetch_json(f"{TCGCSV}/{cat}/groups")["results"]
+            if RETRY_UNMATCHED:
+                todo = [g for g in groups if cat_map.get(str(g["groupId"])) is None]
+            else:
+                todo = [g for g in groups if not (NEW_ONLY and str(g["groupId"]) in cat_map)]
+            log(f"[{game}] {len(groups)} groups, mapping {len(todo)}")
+            if not todo:
+                continue
+            ctx = load_set_context(game)
+        except (OSError, ValueError) as exc:
+            if not best_effort:
+                raise
+            err(f"  [{game}] catalog unavailable ({exc}); keeping existing maps")
+            skipped.append(game)
+            continue
+        groups_map[str(cat)] = cat_map
         for g in todo:
             gid = str(g["groupId"])
             set_key = map_group(game, g, ctx)
@@ -179,13 +202,12 @@ def main() -> int:
                 unmatched.append(f"{game}: {g.get('abbreviation')!r} {g.get('name')!r}")
                 cat_map[gid] = None  # remembered so --new-only skips it
                 continue
-            cat_map[gid] = set_key
             # product map for this set
             try:
                 prods = fetch_json(f"{TCGCSV}/{cat}/{g['groupId']}/products")["results"]
             except Exception as e:  # noqa: BLE001
                 err(f"  {game}/{set_key}: products fetch failed ({e})")
-                cat_map[gid] = None
+                # Leave temporary failures pending rather than recording a no-match.
                 continue
             # A printing is only a "variant" to skip when it COLLIDES with another
             # product on the same collector number (e.g. a Mirror Foil sharing the
@@ -209,6 +231,7 @@ def main() -> int:
                     pmap[str(p["productId"])] = [key, 0 if p is base else 1]
             if pmap:
                 save_json(MAPS / "products" / game / f"{set_key}.json", pmap)
+            cat_map[gid] = set_key
             time.sleep(0.11)
         save_json(MAPS / "groups.json", groups_map)
 
@@ -216,6 +239,8 @@ def main() -> int:
         log(f"\n{len(unmatched)} unmatched groups (no history for these):")
         for u in unmatched[:60]:
             log(f"  - {u}")
+    if skipped:
+        err(f"Mapping deferred until the next run: {', '.join(skipped)}")
     log("done")
     return 0
 

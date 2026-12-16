@@ -1,0 +1,79 @@
+"""Offline regression coverage for the scheduled set mapper."""
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import URLError
+
+import build_maps as m
+
+
+class DailyMappingTest(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.maps = Path(temp)
+        self.enterContext(patch.multiple(m, MAPS=self.maps, NEW_ONLY=True,
+                                         RETRY_UNMATCHED=False,
+                                         CATEGORIES={68: "one-piece", 85: "pokemon-ja"}))
+        self.enterContext(patch.object(m.time, "sleep"))
+        self.old = {"68": {"10": "OP-01"}, "85": {}}
+        m.save_json(self.maps / "groups.json", self.old)
+        self.stderr = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def run_mapper(self, routes):
+        def fetch(url):
+            value = routes[url]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        with patch.object(m, "fetch_json", side_effect=fetch):
+            return m.main()
+
+    def groups(self):
+        return m.load_json(self.maps / "groups.json", {})
+
+    def test_catalog_timeout_does_not_block_other_games(self):
+        self.assertEqual(self.run_mapper({
+            f"{m.TCGCSV}/68/groups": {"results": [{"groupId": 11, "abbreviation": "OP02"}]},
+            "https://optcgapi.com/api/allSets/": URLError(TimeoutError()),
+            f"{m.TCGCSV}/85/groups": {"results": [{"groupId": 22, "abbreviation": "SV1"}]},
+            f"{m.TCGCSV}/85/22/products": {"results": [{"productId": 42, "extendedData": [
+                {"name": "Number", "value": "001/100"}]}]},
+        }), 0)
+        self.assertEqual(self.groups()["68"], {"10": "OP-01"})
+        self.assertEqual(self.groups()["85"], {"22": "sv1"})
+        self.assertEqual(m.load_json(self.maps / "products/pokemon-ja/sv1.json", {}),
+                         {"42": ["1", 0]})
+        self.assertIn("Mapping deferred until the next run: one-piece", self.stderr.getvalue())
+
+    def test_no_new_groups_skips_the_catalog(self):
+        self.assertEqual(self.run_mapper({
+            f"{m.TCGCSV}/68/groups": {"results": [{"groupId": 10}]},
+            f"{m.TCGCSV}/85/groups": {"results": []},
+        }), 0)
+        self.assertEqual(self.groups(), self.old)
+
+    def test_product_timeout_is_retried_next_run(self):
+        routes = {
+            f"{m.TCGCSV}/68/groups": {"results": []},
+            f"{m.TCGCSV}/85/groups": {"results": [{"groupId": 22, "abbreviation": "SV1"}]},
+            f"{m.TCGCSV}/85/22/products": URLError(TimeoutError()),
+        }
+        self.assertEqual(self.run_mapper(routes), 0)
+        self.assertNotIn("22", self.groups()["85"])
+        routes[f"{m.TCGCSV}/85/22/products"] = {"results": []}
+        self.assertEqual(self.run_mapper(routes), 0)
+        self.assertEqual(self.groups()["85"]["22"], "sv1")
+
+    def test_explicit_rebuild_still_raises_on_catalog_timeout(self):
+        with patch.object(m, "NEW_ONLY", False), self.assertRaises(URLError):
+            self.run_mapper({
+                f"{m.TCGCSV}/68/groups": {"results": [{"groupId": 10}]},
+                "https://optcgapi.com/api/allSets/": URLError(TimeoutError()),
+            })
+
+
+if __name__ == "__main__":
+    unittest.main()
